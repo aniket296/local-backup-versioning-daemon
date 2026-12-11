@@ -26,8 +26,11 @@ def main() -> int:
     """Launch the Automated Local Backup & Versioning Daemon Studio."""
     enable_high_dpi()
     root = tk.Tk()
-    BackupVaultStudioApp(root)
-    root.mainloop()
+    app = BackupVaultStudioApp(root)
+    try:
+        root.mainloop()
+    finally:
+        app.shutdown()
     return 0
 
 
