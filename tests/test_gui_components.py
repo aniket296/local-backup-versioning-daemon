@@ -24,33 +24,17 @@ from src.models.backup_models import (
 from src.utils.config import AppSettings
 
 
-@pytest.fixture(scope="module")
-def tk_app_root() -> Iterator[tk.Tk]:
-    """Create a single withdrawn, themed Tk root for the module and destroy cleanly at teardown."""
-    root = tk.Tk()
-    root.withdraw()
-    apply_vault_theme(root)
-    try:
-        yield root
-    finally:
-        try:
-            root.update_idletasks()
-            root.destroy()
-        except tk.TclError:
-            pass
-
-
 @pytest.fixture
-def tk_root(tk_app_root: tk.Tk) -> Iterator[tk.Frame]:
+def tk_root(tk_session_root: tk.Tk) -> Iterator[tk.Frame]:
     """Provide an isolated child container frame per test and destroy all test widgets in finally."""
-    container = tk.Frame(tk_app_root)
+    container = tk.Frame(tk_session_root)
     container.pack(fill=tk.BOTH, expand=True)
     try:
         yield container
     finally:
         try:
             container.destroy()
-            tk_app_root.update_idletasks()
+            tk_session_root.update_idletasks()
         except tk.TclError:
             pass
 

@@ -3,13 +3,32 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tkinter as tk
+from typing import Iterator
 import pytest
 
 from src.core.integrity_verifier import IntegrityVerifier
 from src.core.restore_engine import RestoreEngine
 from src.core.retention_manager import RetentionManager
 from src.core.snapshot_engine import SnapshotEngine
+from src.gui.styles import apply_vault_theme
 from src.models.backup_models import BackupJob, CompressionMode
+
+
+@pytest.fixture(scope="session")
+def tk_session_root() -> Iterator[tk.Tk]:
+    """Single session-scoped withdrawn Tk root to avoid Windows Tcl 8.6 reload errors."""
+    root = tk.Tk()
+    root.withdraw()
+    apply_vault_theme(root)
+    try:
+        yield root
+    finally:
+        try:
+            root.update_idletasks()
+            root.destroy()
+        except tk.TclError:
+            pass
 
 
 @pytest.fixture

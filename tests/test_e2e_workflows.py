@@ -36,18 +36,9 @@ class _FakeTrayIcon:
         self.stopped = True
 
 
-@pytest.fixture(scope="module")
-def tk_master() -> Iterator[tk.Tk]:
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        yield root
-    finally:
-        try:
-            root.update_idletasks()
-            root.destroy()
-        except tk.TclError:
-            pass
+@pytest.fixture
+def tk_master(tk_session_root: tk.Tk) -> tk.Tk:
+    return tk_session_root
 
 
 @pytest.fixture
