@@ -52,18 +52,22 @@ def compress_payload(raw_bytes: bytes, mode: CompressionMode) -> bytes:
 
 def _atomic_write_bytes(target: Path, data: bytes) -> None:
     """Atomically write bytes to target using a same-directory temporary file and os.replace."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".part", dir=str(target.parent))
-    tmp_path = Path(tmp_name)
+    target_str = str(target)
+    tmp_name = f"{target_str}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        with os.fdopen(fd, "wb") as handle:
+        with open(tmp_name, "wb") as handle:
             handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(target_str), exist_ok=True)
+        with open(tmp_name, "wb") as handle:
+            handle.write(data)
+    try:
+        os.replace(tmp_name, target_str)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
         raise
 
 
@@ -103,53 +107,90 @@ class SnapshotEngine:
 
         vault_inside_source = _is_subpath(vault_root, source_root)
 
-        previous_snapshots = self.list_snapshots(str(vault_root))
-        latest_snapshot = previous_snapshots[0] if previous_snapshots else None
-        latest_index: dict[str, str] = (
-            {entry.relative_path: entry.sha256 for entry in latest_snapshot.files}
+        latest_snapshot = self._load_latest_snapshot(vault_root)
+        latest_entries: dict[str, FileEntry] = (
+            {entry.relative_path: entry for entry in latest_snapshot.files}
             if latest_snapshot is not None
             else {}
         )
+        latest_index: dict[str, str] = {
+            rel: entry.sha256 for rel, entry in latest_entries.items()
+        }
+        latest_blob_meta: dict[str, tuple[int, CompressionMode]] = {
+            entry.sha256: (entry.compressed_bytes, entry.compression)
+            for entry in latest_entries.values()
+        }
 
-        # Phase 1: Scan source files and compute SHA-256 digests
-        scanned: list[tuple[str, Path, str, int, float]] = []
-        for dirpath, dirnames, filenames in os.walk(source_root):
-            current_dir = Path(dirpath)
+        # Phase 1: Scan source files via os.scandir (zero extra stat/islink syscalls on Windows)
+        scanned: list[tuple[str, str, str, int, float, Optional[bytes]]] = []
+        source_root_str = str(source_root)
+        vault_root_str = str(vault_root)
+        vault_prefix = vault_root_str + os.sep
+        now_ts = datetime.now(timezone.utc).timestamp()
 
-            # Prune vault directory (if nested inside source) and excluded directories in-place
-            kept_dirs: list[str] = []
-            for dname in sorted(dirnames):
-                candidate_dir = current_dir / dname
-                if vault_inside_source and _is_subpath(candidate_dir, vault_root):
-                    continue
-                rel_dir = normalize_rel_path(str(candidate_dir.relative_to(source_root)))
-                if should_exclude(rel_dir, job.exclude_patterns):
-                    continue
-                kept_dirs.append(dname)
-            dirnames[:] = kept_dirs
+        def _walk_scandir(dir_str: str, rel_prefix: str) -> None:
+            try:
+                dir_entries = sorted(os.scandir(dir_str), key=lambda e: e.name)
+            except OSError:
+                return
 
-            for fname in sorted(filenames):
-                file_path = current_dir / fname
-                if vault_inside_source and _is_subpath(file_path, vault_root):
+            for entry in dir_entries:
+                entry_path = entry.path
+                if vault_inside_source and (
+                    entry_path == vault_root_str or entry_path.startswith(vault_prefix)
+                ):
                     continue
-                if file_path.is_symlink():
+                if entry.is_symlink():
                     continue
-                rel_path = normalize_rel_path(str(file_path.relative_to(source_root)))
+
+                rel_path = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
                 if should_exclude(rel_path, job.exclude_patterns):
                     continue
 
-                try:
-                    stat_info = file_path.stat()
-                    sha256_hex = self._hash_file(file_path)
-                except OSError:
-                    # Skip transient locked/disappeared files gracefully
+                if entry.is_dir(follow_symlinks=False):
+                    _walk_scandir(entry_path, rel_path)
                     continue
 
-                scanned.append(
-                    (rel_path, file_path, sha256_hex, stat_info.st_size, stat_info.st_mtime)
-                )
+                if not entry.is_file(follow_symlinks=False):
+                    continue
 
-        current_index = {rel_path: sha for rel_path, _, sha, _, _ in scanned}
+                try:
+                    stat_info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+
+                size_bytes = stat_info.st_size
+                mtime = stat_info.st_mtime
+                prev = latest_entries.get(rel_path)
+                cached_raw: Optional[bytes] = None
+
+                # Differential fast-path: reuse SHA-256 for settled unchanged files
+                if (
+                    prev is not None
+                    and prev.size_bytes == size_bytes
+                    and prev.mtime == mtime
+                    and abs(now_ts - mtime) > 0.05
+                ):
+                    sha256_hex = prev.sha256
+                elif size_bytes <= 2 * 1024 * 1024:
+                    try:
+                        with open(entry_path, "rb") as fh:
+                            cached_raw = fh.read()
+                        sha256_hex = hashlib.sha256(cached_raw).hexdigest()
+                        size_bytes = len(cached_raw)
+                    except OSError:
+                        continue
+                else:
+                    try:
+                        sha256_hex = self._hash_file_str(entry_path)
+                    except OSError:
+                        continue
+
+                scanned.append((rel_path, entry_path, sha256_hex, size_bytes, mtime, cached_raw))
+
+        _walk_scandir(source_root_str, "")
+
+        current_index = {rel_path: sha for rel_path, _, sha, _, _, _ in scanned}
         if skip_if_unchanged and latest_snapshot is not None and current_index == latest_index:
             return None
 
@@ -159,32 +200,41 @@ class SnapshotEngine:
         deduplicated_files = 0
         logical_bytes = 0
         stored_new_bytes = 0
+        blobs_root_str = str(blobs_root)
 
-        for rel_path, file_path, sha256_hex, size_bytes, mtime in scanned:
+        for rel_path, file_path_str, sha256_hex, size_bytes, mtime, cached_raw in scanned:
             logical_bytes += size_bytes
-            blob_path = get_blob_path(vault_root, sha256_hex)
+            blob_str = os.path.join(blobs_root_str, sha256_hex[:2], f"{sha256_hex}.blob")
 
-            if blob_path.exists():
-                compressed_bytes = blob_path.stat().st_size
-                blob_codec = self._detect_blob_codec(blob_path, fallback=job.compression)
+            cached_meta = latest_blob_meta.get(sha256_hex)
+            if cached_meta is not None:
+                compressed_bytes, blob_codec = cached_meta
+                deduplicated_files += 1
+            elif os.path.exists(blob_str):
+                compressed_bytes = os.path.getsize(blob_str)
+                blob_codec = self._detect_blob_codec(Path(blob_str), fallback=job.compression)
+                latest_blob_meta[sha256_hex] = (compressed_bytes, blob_codec)
                 deduplicated_files += 1
             else:
-                raw_bytes = file_path.read_bytes()
-                # Recompute digest on exact read bytes to guard against mid-scan edits
-                actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-                sha256_hex = actual_sha
-                size_bytes = len(raw_bytes)
-                blob_path = get_blob_path(vault_root, sha256_hex)
+                if cached_raw is not None:
+                    raw_bytes = cached_raw
+                else:
+                    raw_bytes = Path(file_path_str).read_bytes()
+                    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+                    size_bytes = len(raw_bytes)
+                    blob_str = os.path.join(blobs_root_str, sha256_hex[:2], f"{sha256_hex}.blob")
 
-                if blob_path.exists():
-                    compressed_bytes = blob_path.stat().st_size
-                    blob_codec = self._detect_blob_codec(blob_path, fallback=job.compression)
+                if os.path.exists(blob_str):
+                    compressed_bytes = os.path.getsize(blob_str)
+                    blob_codec = self._detect_blob_codec(Path(blob_str), fallback=job.compression)
+                    latest_blob_meta[sha256_hex] = (compressed_bytes, blob_codec)
                     deduplicated_files += 1
                 else:
                     payload = compress_payload(raw_bytes, job.compression)
-                    _atomic_write_bytes(blob_path, payload)
+                    _atomic_write_bytes(Path(blob_str), payload)
                     compressed_bytes = len(payload)
                     blob_codec = job.compression
+                    latest_blob_meta[sha256_hex] = (compressed_bytes, blob_codec)
                     changed_files += 1
                     stored_new_bytes += compressed_bytes
 
@@ -220,10 +270,31 @@ class SnapshotEngine:
         )
 
         manifest_path = manifests_root / f"{snapshot_id}.json"
-        manifest_bytes = json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False).encode("utf-8")
+        manifest_bytes = json.dumps(
+            manifest.to_dict(), separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
         _atomic_write_bytes(manifest_path, manifest_bytes)
         job.last_snapshot_at = created_at
         return manifest
+
+    def _load_latest_snapshot(self, vault_root: Path) -> Optional[SnapshotManifest]:
+        """Load only the newest valid SnapshotManifest without parsing the entire history."""
+        manifests_root = get_manifests_dir(vault_root)
+        if not manifests_root.exists():
+            return None
+
+        candidates = sorted(
+            manifests_root.glob("*.json"),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for path in candidates:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return SnapshotManifest.from_dict(data)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
 
     def list_snapshots(self, vault_dir: str) -> list[SnapshotManifest]:
         """Load and return all valid SnapshotManifests in vault_dir sorted newest-first."""
@@ -286,15 +357,19 @@ class SnapshotEngine:
         }
 
     @staticmethod
-    def _hash_file(file_path: Path, chunk_size: int = 65536) -> str:
+    def _hash_file_str(file_path: str, chunk_size: int = 65536) -> str:
         digest = hashlib.sha256()
-        with file_path.open("rb") as handle:
+        with open(file_path, "rb") as handle:
             while True:
                 chunk = handle.read(chunk_size)
                 if not chunk:
                     break
                 digest.update(chunk)
         return digest.hexdigest()
+
+    @staticmethod
+    def _hash_file(file_path: Path, chunk_size: int = 65536) -> str:
+        return SnapshotEngine._hash_file_str(str(file_path), chunk_size=chunk_size)
 
     @staticmethod
     def _detect_blob_codec(blob_path: Path, fallback: CompressionMode) -> CompressionMode:

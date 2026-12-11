@@ -120,15 +120,21 @@ class FileEntry:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FileEntry:
-        raw_comp = data.get("compression", CompressionMode.ZLIB.value)
-        compression = (
-            raw_comp
-            if isinstance(raw_comp, CompressionMode)
-            else CompressionMode(str(raw_comp).lower())
-        )
+        raw_comp = data.get("compression", "zlib")
+        if raw_comp == "zlib":
+            compression = CompressionMode.ZLIB
+        elif raw_comp == "lzma":
+            compression = CompressionMode.LZMA
+        elif isinstance(raw_comp, CompressionMode):
+            compression = raw_comp
+        else:
+            compression = CompressionMode(str(raw_comp).lower())
+        rel = data["relative_path"]
+        if "\\" in rel:
+            rel = rel.replace("\\", "/")
         return cls(
-            relative_path=str(data["relative_path"]).replace("\\", "/"),
-            sha256=str(data["sha256"]),
+            relative_path=rel,
+            sha256=data["sha256"],
             size_bytes=int(data["size_bytes"]),
             compressed_bytes=int(data["compressed_bytes"]),
             mtime=float(data["mtime"]),
