@@ -178,14 +178,6 @@ class BackupVaultStudioApp:
         self._poll_after_id = self.root.after(250, self._schedule_queue_poll)
 
     def _drain_queues(self) -> None:
-        while True:
-            try:
-                event = self._event_queue.get_nowait()
-            except queue.Empty:
-                break
-            self.snapshot_explorer.append_event(event)
-            self.status_var.set(f"[{event.job_name}] {event.message}")
-
         needs_refresh = False
         while True:
             try:
@@ -212,6 +204,14 @@ class BackupVaultStudioApp:
             elif action == "exit_app":
                 self.shutdown()
                 return
+
+        while True:
+            try:
+                event = self._event_queue.get_nowait()
+            except queue.Empty:
+                break
+            self.snapshot_explorer.append_event(event)
+            self.status_var.set(f"[{event.job_name}] {event.message}")
 
         if needs_refresh:
             selected_id = self._selected_job.job_id if self._selected_job else None
